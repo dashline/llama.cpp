@@ -467,6 +467,7 @@ static void mul_mat_vec_f_switch_fusion(
     if (nrows % 256 == 0 && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         grid.x += 2;
     }
+    ggml_cuda_grid_stall_pad(grid, block_dims);
     const ggml_cuda_kernel_launch_params launch_params = {grid, block_dims, nbytes_shared, stream};
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
