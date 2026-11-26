@@ -820,6 +820,10 @@ public:
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
+    // the F16 masks cast to F32 once per graph, shared by the layers (set by build_attn)
+    ggml_tensor * self_kq_mask_f32     = nullptr;
+    ggml_tensor * self_kq_mask_swa_f32 = nullptr;
+
     const uint32_t extent;
     const uint32_t extent_swa;
 
@@ -1560,7 +1564,8 @@ struct llm_graph_context {
             ggml_tensor * bias_table, // [n_bins, n_head_q, n_tokens]
             ggml_tensor * sinks, // [n_head_q]
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * rel_table = nullptr) const; // instead of kq_b: [n_head_q, n_dist, n_tokens], gathered here
 
     //
     // pooling

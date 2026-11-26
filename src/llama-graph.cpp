@@ -4476,6 +4476,16 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
     ggml_set_input(inp->self_rel_pos_swa);
     ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
 
+    // the F16 masks cast to F32 once, at the start of the graph rather than inside the first layer of each kind
+    for (bool swa : { false, true }) {
+        ggml_tensor * mask = swa ? inp->get_attn()->self_attn_mask_swa.raw : inp->get_attn()->self_attn_mask.raw;
+        if (mask && mask->type != GGML_TYPE_F32) {
+            ggml_tensor *& f32 = swa ? inp->self_kq_mask_swa_f32 : inp->self_kq_mask_f32;
+            f32 = ggml_cast(ctx0, mask, GGML_TYPE_F32);
+            ggml_build_forward_expand(gf, f32);
+        }
+    }
+
     return (llm_graph_input_mem_hybrid_iswa_rel *) res->add_input(std::move(inp));
 }
 
@@ -4490,7 +4500,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * bias_table,
         ggml_tensor * sinks,
             float     kq_scale,
-            int       il) const {
+            int       il,
+        ggml_tensor * rel_table) const {
     const bool is_swa = hparams.is_swa(il);
 
     auto * inp_attn = inp->get_attn();
@@ -4500,8 +4511,30 @@ ggml_tensor * llm_graph_context::build_attn(
     GGML_ASSERT(attn_mask.rows == nullptr);
     ggml_tensor * indices = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
 
-    return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, wo_s, q_cur, k_cur, v_cur, nullptr, attn_mask.raw, nullptr,
-            sinks, nullptr, kq_scale, il, bias_table, indices);
+    // a mask per head, in the dense layout of the input mask, which flash attention takes in F16
+    ggml_tensor * kq_mask = attn_mask.raw;
+    if (kq_mask->type != GGML_TYPE_F32) {
+        ggml_tensor *& kq_mask_f32 = is_swa ? inp->self_kq_mask_swa_f32 : inp->self_kq_mask_f32;
+        if (!kq_mask_f32) {
+            kq_mask_f32 = ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
+        }
+        kq_mask = kq_mask_f32;
+    }
+    if (rel_table) {
+        // gather, add the mask and cast in one op: only the F16 mask is n_kv x n_tokens x n_head, which is
+        // what lets a long context take large ubatches
+        GGML_ASSERT(cparams.flash_attn && kq_b == nullptr);
+        ggml_tensor * rel_pos = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+        kq_mask = ggml_rel_bias(ctx0, rel_table, rel_pos, kq_mask);
+    } else {
+        kq_mask = ggml_add(ctx0, kq_b, kq_mask);
+        if (cparams.flash_attn) {
+            kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F16);
+        }
+    }
+    cb(kq_mask, "kq_mask_rel_pos", il);
+
+    return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, wo_s, q_cur, k_cur, v_cur, nullptr, kq_mask, nullptr, sinks, nullptr, kq_scale, il);
 }
 
 void llm_graph_context::build_dense_out(
