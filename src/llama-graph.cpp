@@ -4497,7 +4497,7 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * q_cur,
         ggml_tensor * k_cur,
         ggml_tensor * v_cur,
-        ggml_tensor * bias_table,
+        ggml_tensor * kq_b,
         ggml_tensor * sinks,
             float     kq_scale,
             int       il,
@@ -4509,8 +4509,6 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & attn_mask = is_swa ? inp_attn->self_attn_mask_swa : inp_attn->self_attn_mask;
 
     GGML_ASSERT(attn_mask.rows == nullptr);
-    ggml_tensor * indices = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
-
     // a mask per head, in the dense layout of the input mask, which flash attention takes in F16
     ggml_tensor * kq_mask = attn_mask.raw;
     if (kq_mask->type != GGML_TYPE_F32) {

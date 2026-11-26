@@ -1561,7 +1561,7 @@ struct llm_graph_context {
             ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
-            ggml_tensor * bias_table, // [n_bins, n_head_q, n_tokens]
+            ggml_tensor * kq_b, // dense bias [n_kv, n_tokens, n_head_q], or nullptr with rel_table
             ggml_tensor * sinks, // [n_head_q]
                   float   kq_scale,
                     int   il,
