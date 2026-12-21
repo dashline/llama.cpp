@@ -3931,6 +3931,7 @@ struct test_mul_mat_fusion : public test_case {
     const bool skip; // set some ids to a negative value (only for use_id)
     const ggml_type type_b; // type of the input
     const ggml_type type_dst; // type of the mat-mul results
+    const size_t gate_offset; // byte offset for gate weight view when !use_id && with_gate
 
     enum gate_up_variant { NORMAL, GATE_OUTPUT, MERGED_GATE_READER, GATE_ONLY, MERGED_GATE_ONLY, GATE_AS_SCALE, ZERO_EXPERT_STRIDE };
     struct gate_up_options {
@@ -3947,9 +3948,9 @@ struct test_mul_mat_fusion : public test_case {
     test_mul_mat_fusion(ggml_type type, ggml_glu_op op, int64_t m, int64_t n, int64_t k,
                         bool use_id = false, int n_mats = 1, int n_used = 1, bool b = false, bool with_bias = false, bool with_gate = true,
                         bool with_lane_scale = false, std::array<int64_t, 2> batch_dims = {4, 2}, bool skip = false,
-                        ggml_type type_b = GGML_TYPE_F32, ggml_type type_dst = GGML_TYPE_F32)
+                        ggml_type type_b = GGML_TYPE_F32, ggml_type type_dst = GGML_TYPE_F32, size_t gate_offset = 0)
     : type(type), glu_op(op), m(m), n(n), k(k), use_id(use_id), n_mats(n_mats), n_used(n_used), b(b), with_bias(with_bias),
-        with_gate(with_gate), with_lane_scale(with_lane_scale), batch_dims(batch_dims), skip(skip), type_b(type_b), type_dst(type_dst) {
+        with_gate(with_gate), with_lane_scale(with_lane_scale), batch_dims(batch_dims), skip(skip), type_b(type_b), type_dst(type_dst), gate_offset(gate_offset) {
         if (use_id) {
             GGML_ASSERT(n_used <= n_mats);
         }
@@ -3973,6 +3974,9 @@ struct test_mul_mat_fusion : public test_case {
         }
         if (gate_up_only) {
             s += ",gate_up_only=1," + VARS_TO_STR2(scale, variant);
+        }
+        if (gate_offset != 0) {
+            s += "," + VAR_TO_STR(gate_offset);
         }
         return s;
     }
@@ -4072,8 +4076,26 @@ struct test_mul_mat_fusion : public test_case {
             gate = ggml_view_3d(ctx, gu, n, n_used, m, gu->nb[1], gu->nb[2], 0);
             up   = ggml_view_3d(ctx, gu, n, n_used, m, gu->nb[1], gu->nb[2], n * gu->nb[0]);
         } else {
-            ggml_tensor * gate_w = with_gate ? weights(n) : nullptr;
-            ggml_tensor * up_w = weights(n);
+            ggml_tensor * gate_w = nullptr;
+            ggml_tensor * up_w = nullptr;
+            if (gate_offset != 0 && with_gate && !use_id) {
+                GGML_ASSERT(gate_offset <= ggml_row_size(type, 8));
+                ggml_tensor * gate_base = ggml_new_tensor_4d(ctx, type, k + 8, n, batch_dims[0], batch_dims[1]);
+                ggml_tensor * up_base   = ggml_new_tensor_4d(ctx, type, k + 8, n, batch_dims[0], batch_dims[1]);
+                gate_w = ggml_view_4d(ctx, gate_base, k, n, batch_dims[0], batch_dims[1],
+                    gate_base->nb[1], gate_base->nb[2], gate_base->nb[3], gate_offset);
+                up_w   = ggml_view_4d(ctx, up_base, k, n, batch_dims[0], batch_dims[1],
+                    up_base->nb[1], up_base->nb[2], up_base->nb[3], 0);
+                if (mode == MODE_TEST) {
+                    // Emit both VIEW nodes before the projections so the graph stays
+                    // VIEW VIEW MUL_MAT ADD MUL_MAT ADD GLU ADD and gated fusion matches.
+                    ggml_build_forward_order(gf, gate_w);
+                    ggml_build_forward_order(gf, up_w);
+                }
+            } else {
+                gate_w = with_gate ? weights(n) : nullptr;
+                up_w   = weights(n);
+            }
             gate = with_gate ? project(gate_w) : nullptr;
             up = project(up_w, variant == GATE_AS_SCALE ? gate : nullptr);
         }
@@ -4776,6 +4798,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
     // BF16 mat-vec with short rows and the fused bias written in place (x_bias == dst)
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_BF16, 1000, 1, 256, MUL_MAT_ADD_RES_INPLACE));
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_BF16,  260, 1, 256, MUL_MAT_ADD_MM_RES));
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_BF16,  260, 1, 256, MUL_MAT_ADD_RES_INPLACE));
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_BF16, 8192, 1, 256, MUL_MAT_ADD_MM_RES));
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_BF16,  260, 1, 8192, MUL_MAT_ADD_MM_RES));
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3));
     for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
         for (int64_t n : { 1, 2, 3, 4, 8, 9 }) {
@@ -4855,9 +4881,24 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         false, 1, 1, false, false, false, true, {2, 1}));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_F8_E4M3, GGML_GLU_OP_SWIGLU, 16, 31, 257,
         false, 1, 1, false, false, false, true, {1, 1}));
-    // BF16 mat-vec with short rows and a fused bias (CUDA: one warp per row)
+    // BF16 mat-vec with short rows and a fused bias (CUDA/HIP: one warp per row), plus gated paths (generic MMVF)
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_BF16, GGML_GLU_OP_SWIGLU, 1, 1003, 256,
         false, 1, 1, false, true, false, false, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_BF16, GGML_GLU_OP_SWIGLU, 1,  260, 256,
+        false, 1, 1, false, true, true,  false, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_BF16, GGML_GLU_OP_GEGLU,  1,  257, 258,
+        false, 1, 1, false, true, true,  false, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_BF16, GGML_GLU_OP_SWIGLU, 1,  260, 2048,
+        false, 1, 1, false, true, true,  false, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_BF16, GGML_GLU_OP_SWIGLU, 1,  260, 256,
+        true,  8, 2, false, true, true,  false, {1, 1}, true));
+    // gate-only alignment offsets (+4/+8 pair-safe fallback, +16 16-byte aligned vec8)
+    for (size_t gate_off : {size_t(4), size_t(8), size_t(16)}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_BF16, GGML_GLU_OP_SWIGLU, 1, 260,  256,
+            false, 1, 1, false, true, true, false, {1, 1}, false, GGML_TYPE_F32, GGML_TYPE_F32, gate_off));
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_BF16, GGML_GLU_OP_SWIGLU, 1, 260, 1024,
+            false, 1, 1, false, true, true, false, {1, 1}, false, GGML_TYPE_F32, GGML_TYPE_F32, gate_off));
+    }
 
     for (ggml_type type : base_types) {
         for (bool with_gate : {false, true}) {
