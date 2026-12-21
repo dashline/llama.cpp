@@ -73,11 +73,15 @@ struct test_mul_mat : public test_case {
     const bool weights; // a in a weights buffer (CUDA with PDL reads weights early)
     const int scale_gran; // weight scale granularity: 0=default, 1=per-tensor, 2=per-output-channel
     const bool scale_view;
+    const size_t offset_b; // byte offset of the b view when k_v > k
 
     std::string vars() override {
         std::string s = VARS_TO_STR16(type_a, type_b, m, n, k, bs, nr, per, k_v, o, src_overlap, m_v, pad, offset_a, scale_gran, scale_view);
         if (weights) {
             s += ",weights=1";
+        }
+        if (offset_b != 0) {
+            s += "," + VAR_TO_STR(offset_b);
         }
         return s;
     }
@@ -114,8 +118,8 @@ struct test_mul_mat : public test_case {
             std::array<int64_t, 2> bs = {10, 10},
             std::array<int64_t, 2> nr = {2, 2},
             std::array<int64_t, 4> per = {0, 1, 2, 3},
-            int64_t k_v = 0, uint32_t o = 1, bool src_overlap = false, int64_t m_v = 0, int64_t pad = 0, size_t offset_a = 0, bool weights = false, int scale_gran = 0, bool scale_view = false)
-        : type_a(type_a), type_b(type_b), m(m), n(n), k(k), bs(bs), nr(nr), per(per), k_v(k_v), o(o), src_overlap(src_overlap), m_v(m_v), pad(pad), offset_a(offset_a), weights(weights), scale_gran(scale_gran), scale_view(scale_view) {}
+            int64_t k_v = 0, uint32_t o = 1, bool src_overlap = false, int64_t m_v = 0, int64_t pad = 0, size_t offset_a = 0, bool weights = false, int scale_gran = 0, bool scale_view = false, size_t offset_b = 0)
+        : type_a(type_a), type_b(type_b), m(m), n(n), k(k), bs(bs), nr(nr), per(per), k_v(k_v), o(o), src_overlap(src_overlap), m_v(m_v), pad(pad), offset_a(offset_a), weights(weights), scale_gran(scale_gran), scale_view(scale_view), offset_b(offset_b) {}
 
     bool use_weight_context() override {
         return weights;
@@ -192,8 +196,9 @@ struct test_mul_mat : public test_case {
             if (k_v != 0) {
                 GGML_ASSERT(k_v > k);
                 GGML_ASSERT(offset_a <= ggml_row_size(type_a, k_v) - ggml_row_size(type_a, k));
+                GGML_ASSERT(offset_b <= ggml_row_size(type_b, k_v) - ggml_row_size(type_b, k));
                 a = ggml_view_4d(ctx, a, k, m, bs[0],       bs[1],       a->nb[1], a->nb[2], a->nb[3], offset_a);
-                b = ggml_view_4d(ctx, b, k, n, bs[0]*nr[0], bs[1]*nr[1], b->nb[1], b->nb[2], b->nb[3], 0);
+                b = ggml_view_4d(ctx, b, k, n, bs[0]*nr[0], bs[1]*nr[1], b->nb[1], b->nb[2], b->nb[3], offset_b);
             }
             if (m_v != 0) {
                 GGML_ASSERT(m_v > m);
@@ -1875,6 +1880,71 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // the same with a row stride longer than the row
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1003, 1, 192, {1, 1}, {1, 1}, {0, 1, 2, 3}, 256));
 
+    // BF16 mat-vec directed coverage: wide-load, short-row boundaries, pair fallback and odd rejection
+    for (int k : {8, 96, 120, 128, 136, 255, 256, 258, 300, 350, 504, 512, 520, 1024, 2048, 8192}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 257, 1, k, {1, 1}, {1, 1}));
+    }
+    for (int m : {255, 256, 257, 258, 260, 512, 1003, 1024, 1025, 1536, 8192}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, m, 1, 256, {1, 1}, {1, 1}));
+    }
+    for (int m : {1024, 1025, 8192}) {
+        for (int k : {96, 120, 128}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, m, 1, k, {1, 1}, {1, 1}));
+        }
+    }
+    // Qwen4 HC up/down/head and indexer BF16 mat-vec shapes across small batch sizes
+    for (int n : {1, 2, 3, 8}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 8192, n,  256, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  260, n, 8192, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  256, n, 8192, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  512, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 260, n,  256, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 260, n, 1024, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  257, 2, 258, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 257, 2, 258, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 260, 2, 256, {1, 1}, {1, 1}, {0, 1, 2, 3}, 260));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 260, 2, 256, {1, 1}, {1, 1}, {0, 1, 2, 3}, 264));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 260, 2, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1028));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 260, 2, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1032));
+    // broadcast and permuted outer dimensions at short-row and K=1024 multi-column shapes
+    for (int n : {1, 2, 3}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  260, n,  256, {2, 2}, {2, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 260, n,  256, {2, 1}, {3, 2}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  260, n, 1024, {2, 2}, {2, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 260, n, 1024, {2, 1}, {3, 2}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 1,  256, {2, 2}, {2, 1}, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 3,  256, {2, 2}, {2, 1}, {0, 1, 3, 2}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 3, 1024, {2, 2}, {2, 1}, {0, 1, 3, 2}));
+    // padded rows, A/B alignment offsets (pair-safe and 16-byte aligned) and padded channels at K=256 and K=1024
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 1,  256, {1, 1}, {1, 1}, {0, 1, 2, 3},  257));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 1,  256, {1, 1}, {1, 1}, {0, 1, 2, 3},  258));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 2,  256, {1, 1}, {1, 1}, {0, 1, 2, 3},  258));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 1, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1026));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 2, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1026));
+    for (size_t offset_a : {size_t(0), size_t(2), size_t(4), size_t(8), size_t(16)}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 1,  256, {1, 1}, {1, 1}, {0, 1, 2, 3},  264, 1, false, 0, 0, offset_a));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 2,  256, {1, 1}, {1, 1}, {0, 1, 2, 3},  264, 1, false, 0, 0, offset_a));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 1, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1032, 1, false, 0, 0, offset_a));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 2, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1032, 1, false, 0, 0, offset_a));
+    }
+    // Y-only pair-safe offsets (+8/+16 bytes for F32, +4/+8/+16 bytes for BF16) with 16-byte aligned weights
+    for (size_t offset_b : {size_t(8), size_t(16)}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 1,  256, {1, 1}, {1, 1}, {0, 1, 2, 3},  264, 1, false, 0, 0, 0, false, 0, false, offset_b));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 1, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1032, 1, false, 0, 0, 0, false, 0, false, offset_b));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 2, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1032, 1, false, 0, 0, 0, false, 0, false, offset_b));
+    }
+    for (size_t offset_b : {size_t(4), size_t(8), size_t(16)}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 260, 1, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1032, 1, false, 0, 0, 0, false, 0, false, offset_b));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 260, 2, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1032, 1, false, 0, 0, 0, false, 0, false, offset_b));
+    }
+    for (int64_t pad : {int64_t(2), int64_t(4), int64_t(16)}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 1,  256, {2, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 264, pad));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 2,  256, {2, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 264, pad));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 2, 1024, {2, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 264, pad));
+    }
+
     // BF16 is absent from base_types: add the 3 standard non-contig permutations explicitly
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 16,  1, 256, {2, 3}, {1, 1}, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 16,  1, 256, {2, 3}, {1, 1}, {0, 1, 3, 2}));
@@ -2462,6 +2532,20 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
+    // BF16 MUL_MAT_ID MMVF coverage: wide-load, pair fallback, odd-K rejection, broadcast, strided experts, ids_offset and -1 slots
+    for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        for (int n : {1, 2, 3, 8}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, type_b, 8, 2, false, 260, n,  256,   0, false, true));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, type_b, 8, 2, true,  260, n,  256, 264, true,  true));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, type_b, 8, 2, false, 260, n,  258,   0, false, true));
+        }
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, type_b, 8, 2, false, 260, 1,  255, 0, false, true));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, type_b, 8, 2, false, 260, 2, 2048, 0, false, true));
+    }
+    for (int n : {1, 2, 8}) {
+        test_cases.emplace_back(new test_mul_mat_id_skip_all(GGML_TYPE_BF16, GGML_TYPE_F32, 8, 2, false, 260, n, 256, 0, false, true));
+    }
+
 
     for (ggml_type type_a : base_types) {
         for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_F16}) {
@@ -2628,4 +2712,34 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
     }
+
+    // BF16 mat-vec: short-row, Qwen4 HC/indexer, boundary sweep and wider shapes across small batch sizes
+    for (int n : {1, 2, 3, 4, 8}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  8192, n,  256, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   260, n, 8192, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   256, n, 8192, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   512, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  4096, n, 1024, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  4096, n, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 14336, n, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_F32, 16, 4, false, 512, n, 2048));
+    }
+    for (int k : {96, 128, 256, 512}) {
+        for (int m : {256, 1024, 1025, 1536, 2048, 3072, 4096, 6144, 8192}) {
+            if (m == 8192 && k == 256) {
+                continue; // registered above in the n={1,2,3,4,8} loop
+            }
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, m, 1, k, {1, 1}, {1, 1}));
+        }
+    }
+    for (int k : {120, 136, 192, 504, 520}) {
+        for (int m : {1024, 8192}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, m, 1, k, {1, 1}, {1, 1}));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   1024, 1, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1026));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   2048, 1, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   8192, 1, 1024, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   8192, 1, 8192, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 128256, 1, 4096, {1, 1}, {1, 1}));
 }
