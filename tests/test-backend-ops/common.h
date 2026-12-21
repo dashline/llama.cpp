@@ -375,6 +375,10 @@ struct test_case {
     }
 
     virtual bool run_whole_graph() { return false; }
+    virtual bool supports_backend(ggml_backend_t backend) {
+        GGML_UNUSED(backend);
+        return true;
+    }
     // the output must be the same in each run on the same backend
     virtual bool deterministic(ggml_backend_t backend) {
         GGML_UNUSED(backend);
