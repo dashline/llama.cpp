@@ -3834,6 +3834,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS"));
     add_opt(common_arg(
+        {"--allow-predecoded-video"},
+        "accept internal \"ide_video_frames\" content parts (JPEG frames decoded by a trusted local helper) as video; "
+        "raw video parts are then refused. Requires --host 127.0.0.1, ::1 or localhost (default: disabled)",
+        [](common_params & params) {
+            params.allow_predecoded_video = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--models-dir"}, "PATH",
         "directory containing models for the router server (default: disabled)",
         [](common_params & params, const std::string & value) {
