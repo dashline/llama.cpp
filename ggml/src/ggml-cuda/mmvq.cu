@@ -821,6 +821,34 @@ struct mmvq_group_args {
     int          n;
 };
 
+// On RDNA4 with ROCm 10.x a launch whose total thread count is a multiple of 65536, or within the last
+// max(4 blocks, 16 waves) below one, takes ~9 us longer than its neighbours (ROCm/TheRock#8634).
+// Adds blocks without rows to grid.x until the launch is outside that window, the kernels return early for them.
+// GGML_CUDA_GRID_STALL_PAD=0 disables it.
+static dim3 mmvq_grid_stall_pad(dim3 block_nums, const dim3 & block_dims) {
+#if defined(GGML_USE_HIP)
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_GRID_STALL_PAD");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!enabled || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+        return block_nums;
+    }
+    const uint64_t nthreads_block = uint64_t(block_dims.x)*block_dims.y*block_dims.z;
+    const uint64_t window         = std::max<uint64_t>(4*nthreads_block, 16*32);
+    for (int pad = 0; pad < 64; ++pad) {
+        const uint64_t rem = (nthreads_block*block_nums.x*block_nums.y*block_nums.z) % 65536;
+        if (rem != 0 && rem <= 65536 - window) {
+            break;
+        }
+        block_nums.x++;
+    }
+#else
+    GGML_UNUSED(block_dims);
+#endif // defined(GGML_USE_HIP)
+    return block_nums;
+}
+
 // The group args from the parameter pack of a group mul_mat_vec_q.
 static __device__ __forceinline__ const mmvq_group_args & mmvq_group(const mmvq_group_args & group) {
     return group;
@@ -888,6 +916,11 @@ static __global__ void mul_mat_vec_q(
 
     const     int tid = warp_size*threadIdx.y + threadIdx.x;
     const     int row0 = rows_per_cuda_block*(blockIdx.x - block0);
+#if defined(GGML_USE_HIP)
+    if (uint32_t(row0) >= nrows_dst) {
+        return; // block added by mmvq_grid_stall_pad
+    }
+#endif // defined(GGML_USE_HIP)
     const     int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
 
@@ -1263,7 +1296,7 @@ static __global__ void mul_mat_vec_q_moe(
 
     const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
 
-    if (token_idx >= ncols_dst) {
+    if (token_idx >= ncols_dst || uint32_t(row0) >= nrows_x) {
         return;
     }
 
@@ -1383,8 +1416,8 @@ static void mul_mat_vec_q_moe_launch(
 
     constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
-    const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
     const dim3 block_dims(warp_size, ncols_dst);
+    const dim3 block_nums = mmvq_grid_stall_pad(dim3(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr)), block_dims);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
 
     const bool has_fusion = mmvq_has_fusion(fusion);
@@ -1567,8 +1600,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters, nwarps_override);
     const int rpb    = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
     const bool shared_expert = ncols_dst == 1 && fusion.shared_up != nullptr;
-    const dim3 block_nums((int64_t(nrows_x) + rpb - 1) / rpb, nchannels_dst + shared_expert, nsamples_dst);
     const dim3 block_dims(warp_size, nwarps);
+    const dim3 grid((int64_t(nrows_x) + rpb - 1) / rpb, nchannels_dst + shared_expert, nsamples_dst);
+    // the row guard in the kernel uses nrows_dst, which is larger than nrows_x for a split matrix
+    const dim3 block_nums = nrows_x == nrows_dst ? mmvq_grid_stall_pad(grid, block_dims) : grid;
     const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
 
     const auto launch = [&](auto kernel) {
