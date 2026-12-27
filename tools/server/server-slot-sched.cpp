@@ -664,6 +664,9 @@ size_t server_prompt_cache::n_tokens() const {
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
+        if (it->prompt.effort_alpha != prompt.effort_alpha) {
+            continue;
+        }
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
         if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
@@ -689,6 +692,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     // remove any cached prompts that are fully contained in the current prompt
     for (auto it = states.begin(); it != states.end();) {
+        if (it->prompt.effort_alpha != prompt.effort_alpha) {
+            ++it;
+            continue;
+        }
         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
         if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
@@ -741,7 +748,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 }
 
 void server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) {
-    if (disk) {
+    if (disk && state.prompt.effort_alpha == 0.0f) {
         disk->save(state);
     }
 }
@@ -757,9 +764,9 @@ void server_prompt_cache::pop_oldest() {
     states.pop_front();
 }
 
-std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const {
-    // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
-    const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
+std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, float effort_alpha, int & lcp, float & f_keep_best) const {
+    // a prompt made with another lora config or reasoning effort steering is cleared before the new one starts, so it counts as empty
+    const bool is_empty = prompt.tokens.empty() || prompt.effort_alpha != effort_alpha || lora_should_clear_cache(prompt.lora, lora_new);
 
     lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
 
@@ -772,6 +779,9 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.cbegin(); it != states.cend(); ++it) {
+        if (it->prompt.effort_alpha != effort_alpha) {
+            continue;
+        }
         if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
             SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
             continue;
@@ -800,22 +810,22 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     return it_best;
 }
 
-bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const {
+bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, float effort_alpha, int32_t n_ctx_slot) const {
     int lcp = 0;
     float f_keep = -1.0f;
-    if (find_better(prompt, tokens_new, lora_new, lcp, f_keep) != states.cend()) {
+    if (find_better(prompt, tokens_new, lora_new, effort_alpha, lcp, f_keep) != states.cend()) {
         return true;
     }
 
-    return disk && !lora_should_clear_cache(disk->lora, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep);
+    return disk && effort_alpha == 0.0f && !lora_should_clear_cache(disk->lora, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep);
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, float effort_alpha, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
     int lcp_best = 0;
     float f_keep_best = -1.0f;
-    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
+    auto it_found = find_better(prompt, tokens_new, lora_new, effort_alpha, lcp_best, f_keep_best);
 
-    if (disk && !lora_should_clear_cache(disk->lora, lora_new)) {
+    if (disk && effort_alpha == 0.0f && !lora_should_clear_cache(disk->lora, lora_new)) {
         server_prompt_cache_state state;
         if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best)) {
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
@@ -1011,6 +1021,12 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
                 continue;
             }
 
+            // a state computed with another reasoning effort steering cannot be reused
+            if (slot.prompt->effort_alpha != task.params.effort_alpha) {
+                SLT_TRC(slot, "%s", " - skipping, different reasoning effort\n");
+                continue;
+            }
+
             // fraction of the Longest Common Prefix length with respect to the input prompt length
             const size_t lcp_len = tokens.get_common_prefix(task.tokens);
             const float f_sim_cur = float(lcp_len) / task.tokens.size();
@@ -1066,7 +1082,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     // the checks above only tell if the outgoing state is worth saving
     // the cache can still hold a better start for this task, so ask it
-    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx);
+    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, task.params.effort_alpha, ret->n_ctx);
 
     return { ret->id, update_cache };
 }

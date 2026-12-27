@@ -149,6 +149,11 @@ enum slot_state {
     SLOT_STATE_PREEMPTED,  // KV cells freed because the cache was full
 };
 
+// alpha of a request with thinking off: the model's "none" alpha when it defines one above 0, else 0.1
+static float server_no_thinking_alpha(float model_alpha) {
+    return model_alpha > 0.0f ? model_alpha : 0.1f;
+}
+
 struct server_slot; // forward declaration
 
 struct server_mbatch {
@@ -469,8 +474,8 @@ struct server_slot {
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, float effort_alpha) {
+        bool res = prompt_cache.load(prompt, tokens, lora_new, effort_alpha, ctx_tgt, ctx_dft, id, n_ctx);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -2038,14 +2043,16 @@ private:
             infos[i].can_donate = other.is_processing()
                 && other.task->type == task.type
                 && can_share_task(*other.task)
-                && are_lora_equal(other.lora, task_loras);
+                && are_lora_equal(other.lora, task_loras)
+                && other.prompt.effort_alpha == task.params.effort_alpha;
 
             const bool is_started = other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_WAIT_OTHER && other.state != SLOT_STATE_STARTED;
             infos[i].n_task_done = is_started ? other.prompt.n_tokens() : -1;
         }
 
-        // the cached tokens are kept only if the adapters do not change
-        const int32_t n_have = are_lora_equal(slot.lora, task_loras) ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
+        // the cached tokens are kept only if the adapters and reasoning effort steering do not change
+        const int32_t n_have = (are_lora_equal(slot.lora, task_loras) && slot.prompt.effort_alpha == task.params.effort_alpha)
+            ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
 
         return slot_sched.select_donor(infos, task, slot.id, n_have);
     }
@@ -2132,7 +2139,7 @@ private:
 
         const auto lora = get_task_lora(task);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        if (!slot.prompt_load(*prompt_cache, task.tokens, lora, task.params.effort_alpha)) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -2142,7 +2149,7 @@ private:
 
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                if (!slot.prompt_load(*prompt_cache, task.tokens, lora, task.params.effort_alpha)) {
                     slot.prompt_clear();
                 }
             }
@@ -2204,6 +2211,14 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        // reasoning effort steering changes every state after the first steered layer: reuse only states of the same alpha
+        if (slot.prompt.effort_alpha != task.params.effort_alpha) {
+            SLT_TRC(slot, "clearing cache for reasoning effort alpha %g -> %g\n", slot.prompt.effort_alpha, task.params.effort_alpha);
+            slot.prompt.clear();
+            slot.prompt.effort_alpha = task.params.effort_alpha;
+        }
+        llama_set_reasoning_effort_alpha(ctx_tgt, slot.id, task.params.effort_alpha);
+
         auto task_loras = get_task_lora(task);
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
@@ -5831,6 +5846,27 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
         }
 
+        // reasoning effort steering: the model's efforts select their alpha, requests without one use the model's
+        // default effort, "none" (thinking off) uses the model's own "none" alpha if it is above 0, else 0.1;
+        // other efforts are refused
+        float effort_alpha = 0.0f;
+        if (ctx_server.model_tgt && llama_model_reasoning_effort_count(ctx_server.model_tgt) > 0) {
+            const llama_model * model = ctx_server.model_tgt;
+            const json effort = json_value(data, "reasoning_effort", json());
+            const std::string name = effort.is_string() ? effort.get<std::string>() : "";
+            const bool known = effort.is_null() ? llama_model_reasoning_effort_alpha(model, nullptr, &effort_alpha)
+                                                : effort.is_string() && llama_model_reasoning_effort_alpha(model, name.c_str(), &effort_alpha);
+            if (name == "none") {
+                effort_alpha = server_no_thinking_alpha(known ? effort_alpha : 0.0f);
+            } else if (!known) {
+                std::string names;
+                for (int32_t i = 0; i < llama_model_reasoning_effort_count(model); ++i) {
+                    names += std::string(i ? ", " : "") + llama_model_reasoning_effort_name(model, i);
+                }
+                throw std::invalid_argument("reasoning_effort must be one of none, " + names + "; got " + effort.dump());
+            }
+        }
+
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
 
         for (size_t i = 0; i < inputs.size(); i++) {
@@ -5851,6 +5887,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     meta->logit_bias_eog,
                     data);
 
+            task.params.effort_alpha = effort_alpha;
             task.apply_chat_session(chat_session);
 
             task.id_slot = json_value(data, "id_slot", -1);
