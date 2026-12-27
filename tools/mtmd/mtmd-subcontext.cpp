@@ -349,6 +349,10 @@ void mtmd_subcontext::warmup_steps() {
         case PROJECTOR_TYPE_DEEPSEEKOCR:
             {
                 // get_dummy_batch() is the global view, also reserve the widest row of tiles
+                // unlimited-svg (max_tiles 0) has no tiles, only the global view
+                if (model.hparams.preproc_max_tiles == 0) {
+                    break;
+                }
                 const int tile_size = model.hparams.preproc_tile_size;
                 mtmd_image_f32 img;
                 img.set_size({tile_size, tile_size * model.hparams.preproc_max_tiles}, true, false);
