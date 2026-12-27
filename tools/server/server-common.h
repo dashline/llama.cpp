@@ -398,6 +398,7 @@ struct server_chat_params {
     bool force_pure_content = false;
     std::string json_schema;
     bool prompt_hints = true;
+    bool allow_predecoded_video = false;
 };
 
 // used by /completions endpoint
