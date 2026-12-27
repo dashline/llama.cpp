@@ -1938,6 +1938,7 @@ private:
                 /* force_pure_content    */ params_base.force_pure_content_parser,
                 /* json_schema           */ params_base.sampling.json_schema,
                 /* prompt_hints          */ params_base.prompt_hints,
+                /* allow_predecoded_video */ params_base.allow_predecoded_video,
             };
 
             {

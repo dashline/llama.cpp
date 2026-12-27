@@ -7,6 +7,7 @@
 #include "server-storage.h"
 #include "server-stream.h"
 #include "server-tools.h"
+#include "server-predecoded-video.h"
 
 #include "arg.h"
 #include "build-info.h"
@@ -301,6 +302,10 @@ static bool server_setup_features(
     const bool loopback_only = std::all_of(params.hostnames.begin(), params.hostnames.end(), [](const std::string & h) {
         return string_ends_with(h, ".sock") || h == "localhost" || h == "::1" || h == "[::1]" || string_starts_with(h, "127.");
     });
+    if (params.allow_predecoded_video && !predecoded_video_hosts_are_loopback(params.hostnames)) {
+        SRV_ERR("%s", "security: --allow-predecoded-video requires --host 127.0.0.1, ::1 or localhost\n");
+        return false;
+    }
     if (tools_enabled && !loopback_only && params.api_keys.empty() && !params.server_tools_allow_unauth) {
         SRV_ERR("%s", "security: server tools, MCP servers or MCP proxy are enabled on a non-loopback address without an API key\n");
         SRV_ERR("%s", "set --api-key, bind to 127.0.0.1, or pass --allow-unauthenticated-tools on a trusted network\n");
@@ -783,6 +788,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     // struct that contains llama context and inference
     server_context ctx_server;
+    if (params.allow_predecoded_video) {
+        ctx_server.set_video_decoder(predecoded_video_decoder());
+    }
     server_routes  routes(params, ctx_server);
     server_tools   tools;
 

@@ -10,6 +10,7 @@
 #include "hash/hash.h"
 
 #include "server-common.h"
+#include "server-predecoded-video.h"
 
 #include <cpp-httplib/httplib.h>
 
@@ -1107,6 +1108,7 @@ static void load_mtmd_bitmaps(
         mtmd::bitmaps & bitmaps,
         std::vector<mtmd_helper::video_ptr> & videos) {
     for (auto & file : files) {
+        predecoded_video_check(mctx, file);
         auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder, init_opt);
         if (!out.bitmap) {
             throw std::runtime_error("Failed to load image or audio file");
@@ -1500,6 +1502,10 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             if (!opt.allow_video) {
                 throw std::runtime_error("video input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
             }
+            if (opt.allow_predecoded_video) {
+                // the pre-decoded frames decoder replaces the built-in one, it opens only ide_video_frames
+                throw std::invalid_argument("raw video input is not accepted by this server, send ide_video_frames");
+            }
 
             // accept the OpenAI-style "video_url" key as an alias of "input_video"
             json input_video = json_value(p, type, json::object());
@@ -1511,6 +1517,19 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             p["text"] = marker;
             p.erase("input_video");
             p.erase("video_url");
+
+        } else if (type == "ide_video_frames") {
+            if (!opt.allow_predecoded_video) {
+                throw std::invalid_argument("ide_video_frames is not enabled on this server");
+            }
+            if (!opt.allow_image) {
+                throw std::invalid_argument("ide_video_frames: video input needs a vision projector (--mmproj)");
+            }
+            out_files.push_back(predecoded_video_pack(p));
+
+            p = json::object();
+            p["type"] = "media_marker";
+            p["text"] = marker;
 
         } else if (type != "text" && type != "tool_reference") {
             throw std::invalid_argument("unsupported content[].type");
