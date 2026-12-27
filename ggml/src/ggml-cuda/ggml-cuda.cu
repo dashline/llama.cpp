@@ -1161,6 +1161,105 @@ struct ggml_backend_cuda_buffer_context {
 
         return true;
     }
+
+    // hipMemcpyAsync() has a fixed cost that dwarfs the transfer time of a small range, and the batched
+    // copy kernel is not available on HIP. A fragmented KV cache is read as thousands of such ranges, so
+    // read nearby ranges with one copy, including the gaps, and pick the requested bytes on the host.
+
+    static constexpr size_t gather_max_gap     =       64 * 1024;
+    static constexpr size_t gather_buffer_size = 8 * 1024 * 1024;
+
+    std::mutex gather_mutex;
+    char *     gather_host_buf = nullptr;
+
+    bool get_tensor_n_gather(
+            const ggml_tensor * const * tensors, void * const * data,
+            const size_t * offsets, const size_t * sizes, size_t n_tensors, cudaStream_t stream) {
+        // staged ranges reach their destination after direct ones, so the destinations must not overlap
+        const char * dst_end = nullptr;
+        for (size_t i = 0; i < n_tensors; i++) {
+            if (sizes[i] == 0) {
+                continue;
+            }
+            if ((const char *) data[i] < dst_end) {
+                return false;
+            }
+            dst_end = (const char *) data[i] + sizes[i];
+        }
+
+        std::lock_guard<std::mutex> lock(gather_mutex);
+
+        if (gather_host_buf == nullptr) {
+            gather_host_buf = (char *) ggml_cuda_host_malloc(gather_buffer_size);
+            if (gather_host_buf == nullptr) {
+                return false;
+            }
+        }
+
+        struct host_copy {
+            void       * dst;
+            const char * src;
+            size_t       size;
+        };
+        std::vector<host_copy> copies;
+        size_t used = 0;
+
+        const auto flush = [&]() {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            for (const auto & c : copies) {
+                memcpy(c.dst, c.src, c.size);
+            }
+            copies.clear();
+            used = 0;
+        };
+
+        for (size_t i = 0; i < n_tensors; ) {
+            if (sizes[i] == 0) {
+                i++;
+                continue;
+            }
+
+            const size_t begin = offsets[i];
+            size_t       end   = begin + sizes[i];
+            size_t       last  = i;
+
+            for (size_t j = i + 1; j < n_tensors; j++) {
+                if (sizes[j] == 0) {
+                    continue;
+                }
+                if (tensors[j] != tensors[i] || offsets[j] < end || offsets[j] - end > gather_max_gap ||
+                        offsets[j] + sizes[j] - begin > gather_buffer_size) {
+                    break;
+                }
+                end  = offsets[j] + sizes[j];
+                last = j;
+            }
+
+            const char * src = (const char *) tensors[i]->data + begin;
+
+            if (last == i) {
+                CUDA_CHECK(cudaMemcpyAsync(data[i], src, sizes[i], cudaMemcpyDeviceToHost, stream));
+            } else {
+                if (used + (end - begin) > gather_buffer_size) {
+                    flush();
+                }
+                char * staged = gather_host_buf + used;
+                CUDA_CHECK(cudaMemcpyAsync(staged, src, end - begin, cudaMemcpyDeviceToHost, stream));
+                for (size_t j = i; j <= last; j++) {
+                    if (sizes[j] != 0) {
+                        copies.push_back({ data[j], staged + (offsets[j] - begin), sizes[j] });
+                    }
+                }
+                used += end - begin;
+            }
+
+            i = last + 1;
+        }
+
+        flush();
+
+        return true;
+    }
 #endif // GGML_USE_HIP
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
@@ -1175,6 +1274,9 @@ struct ggml_backend_cuda_buffer_context {
         }
         if (staged_stream != nullptr) {
             CUDA_CHECK(cudaStreamDestroy(staged_stream));
+        }
+        if (gather_host_buf != nullptr) {
+            CUDA_CHECK(cudaFreeHost(gather_host_buf));
         }
 #endif // GGML_USE_HIP
         CUDA_CHECK(cudaFree(dev_ptr));
@@ -1311,6 +1413,12 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
             ggml_cuda_get_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
         return;
     }
+
+#ifdef GGML_USE_HIP
+    if (ctx->get_tensor_n_gather(tensors, data, offsets, sizes, n_tensors, cudaStreamPerThread)) {
+        return;
+    }
+#endif // GGML_USE_HIP
 
     for (size_t i = 0; i < n_tensors; i++) {
         if (sizes[i] == 0) {
