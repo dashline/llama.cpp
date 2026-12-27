@@ -991,7 +991,7 @@ static constexpr __host__ __device__ bool mmq_few_hip_supported(const ggml_type 
     return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_MXFP4 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
 }
 
-static constexpr int MMQ_FEW_HIP_MAX_NWARPS = 8;
+static constexpr int MMQ_FEW_HIP_MAX_NWARPS = 16;
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 
@@ -1889,6 +1889,10 @@ static void launch_mul_mat_q_few_hip(const ggml_tensor * src0, const ggml_tensor
     int nwarps;
     if (mmq_few_hip_nstages(GGML_CUDA_CC_IS_RDNA3(cc)) == 1) {
         nwarps = std::min(4, nunits);
+    } else if (type == GGML_TYPE_Q4_K && GGML_CUDA_CC_IS_RDNA4(cc)) {
+        // RDNA4 Q4_K: 16 warps on a short, long-K matrix, otherwise 8. The RDNA4 load already takes only the half-warp ints.
+        nwarps = (ne01 <= 512 && nunits >= 16) ? 16 : 8;
+        nwarps = std::min(nwarps, std::max(nunits, 1));
     } else {
         nwarps = std::min<int64_t>((8*nsm + nblocks - 1) / nblocks, MMQ_FEW_HIP_MAX_NWARPS);
         nwarps = std::max(std::min(nwarps, nunits), std::min(2, nunits));
