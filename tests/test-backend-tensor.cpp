@@ -5,6 +5,7 @@
 
 #include "../ggml/src/ggml-backend-impl.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -233,6 +234,70 @@ static bool test_tensor_n(ggml_backend_buffer_type_t buft) {
 
         ggml_backend_tensor_get(t_big, out, 0, sizeof(out));
         if (memcmp(out, expected, sizeof(out)) != 0) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// verify batched reads of fragmented rows, as produced by saving one sequence of a unified KV cache
+static bool test_tensor_n_fragmented(ggml_backend_buffer_type_t buft) {
+    ggml_init_params params = {};
+    params.mem_size = ggml_tensor_overhead()*4;
+    params.no_alloc = true;
+
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return false;
+    }
+
+    const size_t row    = 272;
+    const size_t n_rows = 48*1024;
+
+    std::vector<ggml_tensor *> tensors;
+    ggml_backend_buffer_ptr buf = alloc_tensors(ctx.get(), buft, { row*n_rows/sizeof(float), row*n_rows/sizeof(float) }, tensors);
+    if (!buf) {
+        return false;
+    }
+
+    std::vector<std::vector<uint8_t>> src(tensors.size(), std::vector<uint8_t>(row*n_rows));
+    uint32_t rng = 1;
+    const auto next = [&rng](uint32_t n) {
+        rng = rng*1664525u + 1013904223u;
+        return (rng >> 8) % n;
+    };
+    for (size_t t = 0; t < tensors.size(); t++) {
+        for (auto & b : src[t]) {
+            b = (uint8_t) next(256);
+        }
+        ggml_backend_tensor_set(tensors[t], src[t].data(), 0, src[t].size());
+    }
+
+    // gaps in rows: always small, mixed with some too large to read through, none
+    for (uint32_t mode = 0; mode < 3; mode++) {
+        std::vector<const ggml_tensor *> batch;
+        std::vector<size_t> offsets, sizes, data_offsets;
+        std::vector<uint8_t> expected;
+        for (size_t t = 0; t < tensors.size(); t++) {
+            for (size_t r = next(8); r < n_rows; ) {
+                // an occasional long run, larger than any staging buffer would hold with its neighbors
+                const size_t n = std::min<size_t>(n_rows - r, next(400) == 0 ? 1 + next(24*1024) : 1 + next(6));
+                batch.push_back(tensors[t]);
+                offsets.push_back(r*row);
+                sizes.push_back(next(50) == 0 ? 0 : n*row);
+                data_offsets.push_back(expected.size());
+                expected.insert(expected.end(), src[t].begin() + r*row, src[t].begin() + r*row + sizes.back());
+                // bytes between the destinations must stay untouched
+                expected.insert(expected.end(), next(3), 0xEE);
+                r += n + (mode == 0 ? 1 + next(12) : mode == 1 ? 1 + next(next(8) == 0 ? 2000 : 12) : 0);
+            }
+        }
+
+        std::vector<uint8_t> out(expected.size(), 0xEE);
+        ggml_backend_tensor_get_n(batch.data(), out.data(), offsets.data(), sizes.data(), data_offsets.data(), batch.size());
+        if (out != expected) {
+            fprintf(stderr, "fragmented get_n mismatch: mode=%u ranges=%zu\n", mode, batch.size());
             return false;
         }
     }
@@ -473,7 +538,7 @@ static bool test_quant_view_get(ggml_backend_buffer_type_t buft) {
 
 // unified test set run on a single buffer type
 static bool test_buft(ggml_backend_buffer_type_t buft) {
-    return test_buft_queries_and_alloc(buft) && test_tensor_n(buft) && test_tensor_n_mixed_buft(buft) && test_quant_view_get(buft);
+    return test_buft_queries_and_alloc(buft) && test_tensor_n(buft) && test_tensor_n_fragmented(buft) && test_tensor_n_mixed_buft(buft) && test_quant_view_get(buft);
 }
 
 //
