@@ -134,6 +134,38 @@ static void test(void) {
             std::numeric_limits<int32_t>::max());
 
     {
+        auto g = common_speculative_draft_dflash2_geometry(false, 5, 16, 100, 10);
+        assert(g.n_block_tokens == 6);
+        assert(g.n_verify_tokens == 5);
+        assert(g.fits);
+
+        g = common_speculative_draft_dflash2_geometry(true, 5, 16, 100, 116);
+        assert(g.n_block_tokens == 16);
+        assert(g.n_verify_tokens == 5);
+        assert(g.fits);
+
+        g = common_speculative_draft_dflash2_geometry(true, 5, 16, 100, 115);
+        assert(g.n_block_tokens == 16);
+        assert(g.n_verify_tokens == 5);
+        assert(!g.fits);
+
+        g = common_speculative_draft_dflash2_geometry(true, 20, 16, 0, 16);
+        assert(g.n_block_tokens == 16);
+        assert(g.n_verify_tokens == 15);
+        assert(g.fits);
+
+        g = common_speculative_draft_dflash2_geometry(true, 0, 16, 0, 16);
+        assert(g.n_block_tokens == 16);
+        assert(g.n_verify_tokens == 0);
+        assert(g.fits);
+
+        g = common_speculative_draft_dflash2_geometry(true, 5, 0, 0, 16);
+        assert(g.n_block_tokens == 0);
+        assert(g.n_verify_tokens == 0);
+        assert(!g.fits);
+    }
+
+    {
         common_params_speculative spec;
         spec.synth_len = 3.4;
 
@@ -432,6 +464,13 @@ static void test(void) {
         } catch (const std::invalid_argument &) {
         }
         std::filesystem::remove(path);
+
+        common_params full_block_params;
+        assert(!full_block_params.speculative.draft.full_block);
+
+        argv = {"binary_name", "-m", "model_file.gguf", "--spec-draft-full-block"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), full_block_params, LLAMA_EXAMPLE_SPECULATIVE));
+        assert(full_block_params.speculative.draft.full_block);
     }
 
     {
@@ -609,6 +648,15 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.model.path == "overwritten.gguf");
     assert(params.cpuparams.n_threads == 1010);
+
+    {
+        common_params full_block_env_params;
+        setenv("LLAMA_ARG_SPEC_DRAFT_FULL_BLOCK", "1", true);
+        argv = {"binary_name", "-m", "model_file.gguf"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), full_block_env_params, LLAMA_EXAMPLE_SPECULATIVE));
+        assert(full_block_env_params.speculative.draft.full_block);
+        unsetenv("LLAMA_ARG_SPEC_DRAFT_FULL_BLOCK");
+    }
 #endif // _WIN32
 
     printf("test-arg-parser: test download functions\n\n");
