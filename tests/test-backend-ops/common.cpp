@@ -1224,14 +1224,18 @@ test_status_t test_case::eval(ggml_backend_t backend1,
     bool supported = true;
     std::string unsupported_str;
     for (ggml_backend_t backend : {backend1, backend2}) {
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != NULL; t = ggml_get_next_tensor(ctx.get(), t)) {
+        bool backend_supported = supports_backend(backend);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); backend_supported && t != NULL; t = ggml_get_next_tensor(ctx.get(), t)) {
             if (!ggml_backend_supports_op(backend, t)) {
-                supported = false;
-                if (unsupported_str.empty()) {
-                    unsupported_str = std::string(ggml_backend_name(backend));
-                } else {
-                    unsupported_str += ", " + std::string(ggml_backend_name(backend));
-                }
+                backend_supported = false;
+            }
+        }
+        if (!backend_supported) {
+            supported = false;
+            if (unsupported_str.empty()) {
+                unsupported_str = std::string(ggml_backend_name(backend));
+            } else {
+                unsupported_str += ", " + std::string(ggml_backend_name(backend));
             }
         }
     }
@@ -1420,7 +1424,7 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter, 
         return true;
     }
 
-    if (!ggml_backend_supports_op(backend, out)) {
+    if (!supports_backend(backend) || !ggml_backend_supports_op(backend, out)) {
         // Create test result for unsupported performance test
         test_result result(ggml_backend_name(backend), current_op_name, vars(), "perf", false, false,
                            "not supported");
@@ -1568,7 +1572,7 @@ bool test_case::eval_support(ggml_backend_t backend, const char * op_names_filte
         return true;
     }
 
-    bool supported = ggml_backend_supports_op(backend, out);
+    bool supported = supports_backend(backend) && ggml_backend_supports_op(backend, out);
 
     std::string device_desc = ggml_backend_dev_description(ggml_backend_get_device(backend));
     std::string backend_reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
@@ -1613,11 +1617,11 @@ bool test_case::eval_grad(ggml_backend_t backend, const char * op_names_filter, 
     output_printer->print_operation(test_operation_info(op_desc(out), vars(), ggml_backend_name(backend)));
 
     // check if the backend supports the ops
-    bool        supported  = true;
+    bool        supported  = supports_backend(backend);
     bool        any_params = false;
-    std::string failure_reason;
+    std::string failure_reason = supported ? "" : ggml_backend_name(backend);
 
-    for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != NULL; t = ggml_get_next_tensor(ctx.get(), t)) {
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); supported && t != NULL; t = ggml_get_next_tensor(ctx.get(), t)) {
         if (!ggml_backend_supports_op(backend, t)) {
             supported      = false;
             failure_reason = ggml_backend_name(backend);

@@ -6,6 +6,9 @@
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
 
+#if defined(GGML_USE_HIP)
+#include <cstdint>
+#endif
 
 static constexpr int DSV4_HC = 4;
 
@@ -359,6 +362,64 @@ static bool hc_vec_ok(int64_t n_embd, std::initializer_list<const void *> ptrs, 
     return true;
 }
 
+#if defined(GGML_USE_HIP)
+static bool dsv4_hc_is_gfx12(const int cc) {
+    // Match #if defined(RDNA4) (__GFX12__ in vendors/hip.h) so future families do not hit NO_DEVICE_CODE.
+    return GGML_CUDA_CC_IS_RDNA4(cc) && cc < GGML_CUDA_CC_OFFSET_AMD + 0x1300;
+}
+
+template <bool gated>
+static __global__ void dsv4_hc_post_f32_vec4(
+        const float4 * x,
+        const float4 * residual,
+        const float  * post,
+        float4       * dst,
+        int64_t n_embd4,
+        int64_t sx1_4,
+        int64_t sr1_4,
+        int64_t sr2_4,
+        int64_t sp0,
+        int64_t sp1,
+        int64_t sd1_4,
+        int64_t sd2_4,
+        float gate_scale_in,
+        float gate_scale_out) {
+#if defined(RDNA4)
+    ggml_cuda_pdl_lc();
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= n_embd4) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+
+    const int64_t idst = blockIdx.y;
+    const int64_t it   = blockIdx.z;
+
+    float p = post[idst*sp0 + it*sp1];
+    if constexpr (gated) {
+        p = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p))));
+    }
+
+    const float4 xv = x[it*sx1_4 + i4];
+    const float4 rv = residual[it*sr2_4 + idst*sr1_4 + i4];
+    float s0 = xv.x * p;
+    float s1 = xv.y * p;
+    float s2 = xv.z * p;
+    float s3 = xv.w * p;
+    s0 += rv.x;
+    s1 += rv.y;
+    s2 += rv.z;
+    s3 += rv.w;
+    dst[it*sd2_4 + idst*sd1_4 + i4] = make_float4(s0, s1, s2, s3);
+#else
+    NO_DEVICE_CODE;
+    GGML_UNUSED_VARS(x, residual, post, dst, n_embd4, sx1_4, sr1_4, sr2_4, sp0, sp1, sd1_4, sd2_4, gate_scale_in, gate_scale_out);
+#endif // defined(RDNA4)
+}
+#endif // defined(GGML_USE_HIP)
+
+
 // fused dst = scale_out*sigmoid(x*scale_in + base) + bias_out
 static __global__ void dsv4_hc_weights_f32(
         const float * x,
@@ -564,6 +625,42 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const int64_t hc       = residual->ne[1];
 
     const int block_size = 256;
+
+#if defined(GGML_USE_HIP)
+    if constexpr (std::is_same_v<T, float>) {
+        constexpr size_t vec_bytes = sizeof(float4);
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (dsv4_hc_is_gfx12(cc) && comb == nullptr &&
+                n_embd >= 4 * block_size && n_embd % 4 == 0 &&
+                hc > 0 && hc <= 65535 &&
+                n_tokens > 0 && n_tokens <= 65535 &&
+                nbx0 == sizeof(float) && nbr0 == sizeof(float) && nbd0 == sizeof(float) &&
+                nbx1 % vec_bytes == 0 &&
+                nbr1 % vec_bytes == 0 && nbr2 % vec_bytes == 0 &&
+                nbd1 % vec_bytes == 0 && nbd2 % vec_bytes == 0 &&
+                (((uintptr_t) x->data | (uintptr_t) residual->data | (uintptr_t) dst->data) & (alignof(float4) - 1)) == 0) {
+            const int64_t n_embd4 = n_embd / 4;
+            const int64_t grid_x  = (n_embd4 + block_size - 1) / block_size;
+            if (grid_x <= INT32_MAX && (uint64_t) grid_x * (uint64_t) block_size <= UINT32_MAX) {
+                const dim3 block_dims(block_size, 1, 1);
+                const dim3 grid_dims((unsigned int) grid_x, (unsigned int) hc, (unsigned int) n_tokens);
+                const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+                auto kernel = gated ? dsv4_hc_post_f32_vec4<true> : dsv4_hc_post_f32_vec4<false>;
+                ggml_cuda_kernel_launch(kernel, launch_params,
+                        (const float4 *) x->data, (const float4 *) residual->data,
+                        (const float  *) post->data, (float4 *) dst->data,
+                        n_embd4,
+                        (int64_t) (nbx1 / vec_bytes),
+                        (int64_t) (nbr1 / vec_bytes), (int64_t) (nbr2 / vec_bytes),
+                        (int64_t) (nbp0 / sizeof(float)), (int64_t) (nbp1 / sizeof(float)),
+                        (int64_t) (nbd1 / vec_bytes), (int64_t) (nbd2 / vec_bytes),
+                        gate_in, gate_out);
+                return;
+            }
+        }
+    }
+#endif // defined(GGML_USE_HIP)
+
     const int64_t nr = n_embd * hc * n_tokens;
     const dim3 block_dims(block_size, 1, 1);
     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
