@@ -634,6 +634,8 @@ static bool ggml_cuda_mmvq_has_fusion(const ggml_cuda_mm_fusion_args_device & fu
            fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
 }
 
+static dim3 ggml_cuda_mmvq_grid_stall_pad(dim3 block_nums, const dim3 & block_dims);
+
 template <ggml_type type>
 static void ggml_cuda_mmvq_moe_launch(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
