@@ -278,9 +278,8 @@ static __global__ void ggml_cuda_mmvq_kernel(
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
-    // Two-row blocks with an odd row count clamp the missing second row back to row0 so the K loop stays in bounds.
-    static_assert(rows_per_cuda_block <= 2, "bad rows_per_cuda_block");
-    const uint32_t stride_row_x_i = (rows_per_cuda_block > 1 && uint32_t(row0 + 1) >= nrows_dst) ? 0u : stride_row_x;
+    // Tail blocks can have fewer rows than rows_per_cuda_block (2 on default RDNA4, 4 on some small-K tables).
+    // Clamp a missing row back to row0 so the K loop stays in bounds; those results are not written.
 
     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
@@ -294,7 +293,8 @@ static __global__ void ggml_cuda_mmvq_kernel(
             if (kbx_pf < blocks_per_row_x) {
 #pragma unroll
                 for (int i = 0; i < rows_per_cuda_block; ++i) {
-                    const size_t off = (size_t)((is_group ? row_offset[i] : kbx_offset + i*stride_row_x_i) + kbx_pf) * ggml_cuda_type_traits<type>::bs;
+                    const int row_i = (!is_group && uint32_t(row0 + i) >= nrows_dst) ? 0 : i;
+                    const size_t off = (size_t)((is_group ? row_offset[i] : kbx_offset + row_i*stride_row_x) + kbx_pf) * ggml_cuda_type_traits<type>::bs;
                     ggml_cuda_prefetch_l2((const char *) vx + off);
                     if constexpr (has_fusion) {
                         if (use_gate) {
@@ -310,12 +310,13 @@ static __global__ void ggml_cuda_mmvq_kernel(
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
+                const int row_i = (!is_group && uint32_t(row0 + i) >= nrows_dst) ? 0 : i;
                 tmp[j][i] += vec_dot_q_cuda(
-                    vx, &y[j*stride_col_y + kby], (is_group ? row_offset[i] : kbx_offset + i*stride_row_x_i) + kbx, kqs);
+                    vx, &y[j*stride_col_y + kby], (is_group ? row_offset[i] : kbx_offset + row_i*stride_row_x) + kbx, kqs);
                 if constexpr (has_fusion && !small_k) {
                     if (use_gate) {
                         tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x_i + kbx, kqs);
+                            vgate, &y[j*stride_col_y + kby], kbx_offset + row_i*stride_row_x + kbx, kqs);
                     }
                 }
             }
@@ -335,8 +336,9 @@ static __global__ void ggml_cuda_mmvq_kernel(
                 for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
                     for (int i = 0; i < rows_per_cuda_block; ++i) {
+                        const int row_i = uint32_t(row0 + i) >= nrows_dst ? 0 : i;
                         tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x_i + kbx, kqs);
+                            vgate, &y[j*stride_col_y + kby], kbx_offset + row_i*stride_row_x + kbx, kqs);
                     }
                 }
                 if constexpr (single_iter) {
